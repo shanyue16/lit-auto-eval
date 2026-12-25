@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         洛阳理工学院·随堂评价自动提交
+// @name         洛阳理工学院·随堂/期末评价自动提交
 // @namespace    lljw-lit-auto-eval
-// @version      1.1.2
-// @description  随堂评价列表逐条自动填写并提交：总分在区间内随机、评语多条随机取一（默认“无”）、可拖动/最小化悬浮面板（评分区间/评语池/重试/上限均在面板设置）、提交后确认弹窗自动点、可中止，提交不可逆。
+// @version      1.2.0
+// @description  随堂评价 / 期末评价列表逐条自动填写并提交：总分在区间内随机、评语多条随机取一（默认“无”）、可拖动/最小化悬浮面板（评分区间/评语池/重试/上限均在面板设置）、提交后确认弹窗自动点、可中止，提交不可逆。
 // @match        https://lljw.lit.edu.cn/*
 // @allFrames    true
 // @run-at       document-idle
@@ -31,6 +31,11 @@
   function saveCfg() { try { localStorage.setItem('lit-pj-cfg', JSON.stringify(CFG)); } catch (e) {} }
   /* ========================================================================== */
 
+  // 入口帧：随堂评价列表 / 期末评价列表
+  const MODE = /\/new\/student\/ktpj/.test(location.pathname) ? 'ktpj'
+    : /\/new\/student\/teapj\/qmpj\.page/.test(location.pathname) ? 'qmpj' : '';
+  const MODE_LABEL = MODE === 'qmpj' ? '期末评价' : '随堂评价';
+  if (!MODE) return;
   if (window.__LIT_PJ_LOADED__) return;
   window.__LIT_PJ_LOADED__ = true;
 
@@ -56,10 +61,11 @@
   /* ---------- 行定位 ---------- */
   function parsePjArgs(a) {
     const m = (a.getAttribute('onclick') || '').match(
-      /^pj\(\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*\)/);
+      /^pj\(\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*(?:,\s*'([^']*)'\s*)?\)/);
     if (!m) return null;
-    return { dgksdm: m[1], teadm: m[2], teaxm: m[3], kcmc: m[4], jxhjmc: m[5], wjdm: m[6],
-             key: m[1] + '|' + m[2] + '|' + m[6] };
+    const wjdm = m[6] || '';   // 期末评价 pj(...) 只有 5 个参数，没有 wjdm
+    return { dgksdm: m[1], teadm: m[2], teaxm: m[3], kcmc: m[4], jxhjmc: m[5], wjdm,
+             key: m[1] + '|' + m[2] + '|' + wjdm };
   }
   function findNextTarget(doc) {
     for (const a of doc.querySelectorAll('a[onclick^="pj(\'"]')) {
@@ -91,9 +97,15 @@
 
     const qs = [...doc.querySelectorAll('#pj-form .question')];
     if (!qs.length) return { ok: false, msg: '未找到题目' };
-    // 只作答单选题；必答且非单选的题才拒绝（可选填空题如 txdm=3 textarea 由 fillComment 处理）
+    // 只作答单选题；必答 txdm=3 问答框由 fillComment 用评语池填写，其他必答非单选题才拒绝
     const single = qs.filter(q => q.getAttribute('data-txdm') === '1');
-    const badReq = qs.find(q => q.getAttribute('data-txdm') !== '1' && q.getAttribute('data-sfbt') === '1');
+    const badReq = qs.find(q => {
+      if (q.getAttribute('data-sfbt') !== '1') return false;
+      const tx = q.getAttribute('data-txdm');
+      if (tx === '1') return false;
+      if (tx === '3') return !q.querySelector('textarea.pjzb');
+      return true;
+    });
     if (badReq) return { ok: false, msg: '存在必答非单选题(txdm=' + badReq.getAttribute('data-txdm') + ')，拒绝作答' };
     if (!single.length) return { ok: false, msg: '无单选题可作答' };
 
@@ -135,6 +147,27 @@
       }
       if (!moved) break;
     }
+    // 若页面开启「不能全部选同一项」，且当前恰好全选同一项 → 在不越界前提下微调一题
+    if (cfg && cfg.value === '1' && st.length > 1) {
+      const si = x => {
+        const v = x.opts[x.pos].dataset.index;
+        return (v != null && v !== '') ? v : String(x.pos);
+      };
+      const first = si(st[0]);
+      if (st.every(x => si(x) === first)) {
+        let fixed = false;
+        for (const x of st) {
+          for (const p2 of [x.pos + 1, x.pos - 1]) {
+            if (p2 < 0 || p2 >= x.opts.length) continue;
+            const d = parseFloat(x.opts[p2].dataset.fz) - parseFloat(x.opts[x.pos].dataset.fz);
+            if (total + d >= effMin - 1e-9 && total + d <= effMax + 1e-9) {
+              x.pos = p2; total += d; fixed = true; break;
+            }
+          }
+          if (fixed) break;
+        }
+      }
+    }
     if (total < effMin - 1e-9 || total > effMax + 1e-9)
       return { ok: false, msg: '无法落入区间: 凑出 ' + total + ' ∉ [' + effMin + ',' + effMax + ']' };
 
@@ -150,13 +183,18 @@
   }
 
   function fillComment(doc) {
-    const ta = doc.querySelector('#pfsm textarea') ||
-      doc.querySelector('#pj-form .question[data-txdm="3"] textarea.pjzb');
-    if (!ta) return null;
+    const tas = [];
+    const pfsm = doc.querySelector('#pfsm textarea');
+    if (pfsm) tas.push(pfsm);
+    for (const ta of doc.querySelectorAll('#pj-form .question[data-txdm="3"] textarea.pjzb')) tas.push(ta);
+    if (!tas.length) return null;
     const pool = (CFG.comments && CFG.comments.length) ? CFG.comments : ['无'];
     const pick = pool[Math.floor(Math.random() * pool.length)] || '无';
-    ta.value = pick;
-    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    for (const ta of tas) {
+      ta.value = pick;
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.dispatchEvent(new Event('change', { bubbles: true }));
+    }
     return pick;
   }
 
@@ -291,11 +329,19 @@
     return await waitFor(() => {
       for (const tr of doc.querySelectorAll('tr[id^="datagrid-row"]')) {
         const cb = tr.querySelector('input[name="dgksdm"]');
-        if (!cb || cb.value !== info.dgksdm) continue;
-        const txt = tr.textContent;
-        if (txt.indexOf(info.teaxm) < 0 || txt.indexOf(info.kcmc) < 0) continue;
+        let match;
+        if (cb) {
+          match = cb.value === info.dgksdm
+            && tr.textContent.indexOf(info.teaxm) >= 0 && tr.textContent.indexOf(info.kcmc) >= 0;
+        } else {
+          // 期末评价列表没有行复选框：按列内容匹配教师/课程/教学环节
+          const cell = f => { const td = tr.querySelector('td[field="' + f + '"]'); return td ? td.textContent.trim() : ''; };
+          match = cell('teaxm') === info.teaxm && cell('kcmc') === info.kcmc
+            && (!info.jxhjmc || cell('jxhjmc') === info.jxhjmc);
+        }
+        if (!match) continue;
         const links = [...tr.querySelectorAll('a')];
-        if (links.some(a => a.textContent.indexOf('已评价') >= 0)) return true;
+        if (links.some(a => a.textContent.indexOf('已评价') >= 0 || /viewcls/.test(a.className))) return true;
         // 行还在但未变已评价 → 继续等 reload
       }
       return null;
@@ -347,6 +393,9 @@
       const f = fillForm(doc);
       if (!f.ok) { closeDlg(win, doc); return { ok: false, msg: f.msg }; }
       const cmt = fillComment(doc);
+      const missTa = [...doc.querySelectorAll('#pj-form .question[data-txdm="3"][data-sfbt="1"] textarea.pjzb')]
+        .filter(ta => !ta.value.trim());
+      if (missTa.length) { closeDlg(win, doc); return { ok: false, msg: '必答问答题未填写(' + missTa.length + ' 题)' }; }
 
       win.savePj();
       const out = await waitOutcome(doc, win, tap, 15000);
@@ -442,7 +491,7 @@
       // 标题栏 = 拖动手柄
       '<div id="lit-pj-head" style="display:flex;align-items:center;justify-content:space-between;'
       + 'padding:8px 10px;background:#111827;cursor:move;user-select:none">'
-      + '<span style="font-weight:600">随堂评价自动提交 <span id="lit-pj-state" style="color:#9ca3af;font-weight:400">待机</span></span>'
+      + '<span style="font-weight:600">' + MODE_LABEL + '自动提交 <span id="lit-pj-state" style="color:#9ca3af;font-weight:400">待机</span></span>'
       + '<button id="lit-pj-min" title="最小化/还原" style="width:22px;height:18px;line-height:14px;padding:0;'
       + 'background:#374151;color:#e5e7eb;border:0;border-radius:4px;cursor:pointer">—</button>'
       + '</div>'
@@ -570,11 +619,10 @@
     $('lit-pj-stop').onclick = () => { S.abort = true; setState('中止中…'); $('lit-pj-stop').disabled = true; };
     const ns = sweepSuccessDlg(doc);
     if (ns) log('已清理「评价成功」弹窗 ' + ns + ' 个');
-    log('面板就绪（v1.1.2：拖动/最小化/设置/评价成功弹窗自动清）');
+    log('面板就绪（v1.2.0 · ' + MODE_LABEL + '：拖动/最小化/设置/评价成功弹窗自动清）');
   }
 
-  /* ---------- 入口：仅随堂评价列表 iframe ---------- */
-  if (!/\/new\/student\/ktpj/.test(location.pathname)) return;
+  /* ---------- 入口：随堂评价列表 / 期末评价列表 iframe ---------- */
   waitFor(() => (document.querySelector('#datalist') && document.body) ? true : null, 15000, 250)
     .then(ok => { if (ok) injectPanel(document, window); });
 
